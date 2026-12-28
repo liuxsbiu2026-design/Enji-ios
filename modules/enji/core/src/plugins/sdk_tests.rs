@@ -211,7 +211,7 @@ fn remote_index_cannot_resolve_to_local_files_and_manifest_rejects_reserved_name
     for bad_id in ["CON", "nul.plugin", "trailing.", long_id.as_str()] {
         assert!(Pack::from_json(&declaration(bad_id, &[])).is_err(), "id should fail: {bad_id}");
     }
-    for bad_main in ["CON.js", "dir/aux.js", "trailing.js.", "main.js "] {
+    for bad_main in ["CON.js", "dir/aux.js", "trailing.js.", "dir /main.js", "dir/ sub.js"] {
         let mut p = declaration("ok.id", &[]);
         p["main"] = json!(bad_main);
         assert!(Pack::from_json(&p).is_err(), "main should fail: {bad_main}");
