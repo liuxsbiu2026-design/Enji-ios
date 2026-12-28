@@ -141,9 +141,17 @@ var __enji = (function (config) {
       try { return parse(text); } catch (_) { return text; }
     },
     set: function (key, value) {
-      var text = stringify(value === undefined ? null : value);
-      stored[String(key)] = text;
-      call('storageSet', [String(key), text]);
+      var k = String(key);
+      if (k.length > 256) return false;
+      var text;
+      try {
+        text = stringify(value === undefined ? null : value);
+      } catch (_) {
+        return false;
+      }
+      if (typeof text !== 'string' || text.length > 65536) return false;
+      stored[k] = text;
+      return call('storageSet', [k, text]);
     },
   };
   console = { log: function () { call('log', [Array.prototype.slice.call(arguments).join(' ')]); } };

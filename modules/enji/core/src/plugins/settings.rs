@@ -2,7 +2,13 @@
 
 use super::{Pack, store};
 use serde_json::{Value, json};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn path(id: &str) -> PathBuf {
     // Preserve case even on case-insensitive filesystems. Never use a manifest string as a path component here.
@@ -51,9 +57,16 @@ fn set_at(pack: &Pack, id: &str, value: &Value, dest: &Path) -> Result<Option<Va
     let mut values = resolved(pack, &saved(pack, dest)?);
     if values[id] == value { return Ok(None); }
     values[id] = value.clone();
-    let tmp = dest.with_extension("tmp");
-    fs::create_dir_all(dest.parent().unwrap()).and_then(|()| fs::write(&tmp, values.to_string()))
-        .and_then(|()| fs::rename(&tmp, dest)).map_err(|e| format!("保存插件「{}」的设置失败：{e}", pack.name))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("plugin");
+    let tmp = dest.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = fs::create_dir_all(dest.parent().unwrap())
+        .and_then(|()| fs::write(&tmp, values.to_string()))
+        .and_then(|()| fs::rename(&tmp, dest));
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存插件「{}」的设置失败：{e}", pack.name));
+    }
     Ok(Some(value))
 }
 

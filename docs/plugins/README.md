@@ -46,7 +46,7 @@ if (typeof enji.supports === "function" && enji.supports("queue.page") && plugin
 | `audio.trackGain` | `audio_gain` | `audio.suggestTrackGain`。还需用户选中该插件作为处理方式，建议才可能被采用。 |
 | `plugin.settings` | 无额外权限 | 清单 `settings`、`settings.get`、`settingChanged` |
 | `plugin.actions` | 无额外权限 | 清单 `actions`、`action`；动作内调用其他 API 仍需其权限。 |
-| `bern.cli` | 无额外权限 | `await bern.cli(...)` 进程内调用 Enji 全部应用 CLI 命令、查询、媒体、UI 会话与元命令（`state`、`catalog`、`sessions`、`help`）。 |
+| `bern.cli` | `cli` | `await bern.cli(...)` 进程内调用 Enji 允许范围的应用 CLI 命令、查询、媒体、UI 会话与元命令（敏感账号/插件管理/日志导出与凭据状态字段始终禁止）。 |
 
 旧的 `cover`、`overlay` 权限也仍可用。只关心整曲响度时**不要**申请 `audio`：`loudness`、`audio_gain` 都不会因此启动实时电平或节拍检测。
 
@@ -65,7 +65,7 @@ if (typeof enji.supports === "function" && enji.supports("bern.cli")) {
 }
 ```
 
-`bern.cli` 始终返回 `Promise`，失败时 reject 为带 `.code` 与 `.message` 的 `Error`。在 Enji 中默认向已启用的插件全量开放。
+`bern.cli` 始终返回 `Promise`，失败时 reject 为带 `.code` 与 `.message` 的 `Error`。插件必须在 `pack.json` 的 `permissions` 中显式声明 `"cli"` 后才能调用；未声明时所有调用均返回 `permission_denied`。即使声明了 `"cli"`，宿主也采用白名单模式（默认拒绝），仅开放安全的播放/浏览命令与公开播放状态字段，禁止界面自动化（`ui.click` 等）、账号/插件/文件/上传下载/剪贴板/日志导出及含路径或凭据的状态字段。
 
 ## 播放状态与控制
 

@@ -1,0 +1,52 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run enji-core unit tests before packaging"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-ios:
+    name: iOS (iPhone 17 / iOS 17+)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-swiftui
+          workspaces: . -> target
+
+      - name: Install Rust targets for iOS and embedded WebUI
+        run: |
+          rustup target add wasm32-unknown-unknown aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Run security and unit tests
+        if: ${{ inputs.run_tests != false }}
+        run: cargo test -p enji-core --lib
+
+      - name: Install pinned Bern CLI
+        shell: bash
+        run: |
+          rev=$(sed -n '/^bern = /s/.*rev = "\([^"]*\)".*/\1/p' Cargo.toml)
+          test -n "$rev"
+          cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "$rev" bern-cli
+
+      - name: Package iOS IPA
+        run: bern package --target ios
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: enji-ios-ipa
+          path: target/bern/dist/*
+          if-no-files-found: error

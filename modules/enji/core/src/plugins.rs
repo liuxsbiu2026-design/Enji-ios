@@ -14,7 +14,12 @@
 use crate::store;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 mod bridge;
 pub mod download;
@@ -25,9 +30,147 @@ mod settings;
 mod sdk_tests;
 
 pub use bridge::Call;
+pub(crate) use install::PACKAGE_LIMIT;
 pub use install::{installed, remove, unpack, unpack_for};
 pub use manifest::{Pack, SettingKind};
 pub use settings::setting_values;
+
+const MAX_STORAGE_FILE_BYTES: u64 = 8 << 20;
+const MAX_STORAGE_KEYS_PER_PLUGIN: usize = 256;
+const MAX_STORAGE_KEY_BYTES: usize = 256;
+const MAX_STORAGE_VALUE_BYTES: usize = 64 * 1024;
+const MAX_STORAGE_PLUGIN_BYTES: usize = 256 * 1024;
+
+static STORAGE_LOCK: Mutex<()> = Mutex::new(());
+static STORAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Strict allowlist of `bern.cli` targets permitted when a plugin explicitly declares `"cli"`.
+/// Fail-closed by design: newly added engine/session/shell commands stay denied unless explicitly
+/// allowlisted here. Excludes account/credential actions, plugin management, file/upload/download
+/// actions, log export, clipboard/browser actions, `enji.set_songs`, and UI automation (`@session`).
+const CLI_ALLOWED_TARGETS: &[&str] = &[
+    "state",
+    "catalog",
+    "help",
+    "ui.language",
+    "enji.play",
+    "enji.toggle",
+    "enji.next_song",
+    "enji.previous_song",
+    "enji.seek",
+    "enji.seek_line",
+    "enji.set_volume",
+    "enji.step_volume",
+    "enji.toggle_mute",
+    "enji.next_mode",
+    "enji.toggle_like",
+    "enji.shuffle",
+    "enji.play_queued",
+    "enji.play_next",
+    "enji.add_to_queue",
+    "enji.remove_from_queue",
+    "enji.clear_play_next",
+    "enji.play_fm",
+    "enji.fm_dislike",
+    "enji.play_playlist",
+    "enji.open_playlist",
+    "enji.close_playlist",
+    "enji.open_album",
+    "enji.open_artist",
+    "enji.open_user",
+    "enji.back",
+    "enji.show_panel",
+    "enji.toggle_panel",
+    "enji.browse_lyrics",
+    "enji.set_desktop_lyrics",
+    "enji.set_desktop_lyrics_locked",
+    "enji.set_mini_window",
+    "enji.toggle_mini_window",
+    "enji.enter_mini_window",
+    "enji.restore_from_mini",
+    "enji.close_mini_window",
+    "enji.set_sleep_timer",
+    "enji.clear_sleep_timer",
+    "search.*",
+    "recommend.*",
+    "charts.*",
+];
+
+/// Strict allowlist of public, non-path, non-secret `state` fields visible to `"cli"` plugins
+/// (covering both bare and module-prefixed field names).
+const CLI_ALLOWED_STATE_FIELDS: &[&str] = &[
+    "playing",
+    "enji.playing",
+    "title",
+    "enji.title",
+    "artists",
+    "enji.artists",
+    "album",
+    "enji.album",
+    "duration",
+    "enji.duration",
+    "elapsed",
+    "enji.elapsed",
+    "progress",
+    "enji.progress",
+    "volume",
+    "enji.volume",
+    "muted",
+    "enji.muted",
+    "mode",
+    "enji.mode",
+    "quality",
+    "enji.quality",
+    "liked",
+    "enji.liked",
+    "line",
+    "enji.line",
+    "lyric_now",
+    "enji.lyric_now",
+    "lyric_now_translation",
+    "enji.lyric_now_translation",
+    "lyric_next",
+    "enji.lyric_next",
+    "desktop_lyrics",
+    "enji.desktop_lyrics",
+    "desktop_lyrics_locked",
+    "enji.desktop_lyrics_locked",
+    "mini_window",
+    "enji.mini_window",
+    "appearance",
+    "enji.appearance",
+    "netease",
+    "enji.netease",
+    "login",
+    "enji.login",
+    "fm",
+    "enji.fm",
+    "play_next_count",
+    "enji.play_next_count",
+    "show_translation",
+    "enji.show_translation",
+    "show_furigana",
+    "enji.show_furigana",
+    "word_lyrics",
+    "enji.word_lyrics",
+    "panel",
+    "enji.panel",
+    "panel_open",
+    "enji.panel_open",
+];
+
+/// Construct the least-privilege, fail-closed `bern.cli` policy for a plugin.
+/// Plugins without explicit `"cli"` permission cannot invoke any `bern.cli` target;
+/// plugins with `"cli"` are limited to an explicit allowlist of safe playback/browsing
+/// targets and non-sensitive state fields.
+pub(crate) fn cli_policy(pack: &Pack) -> bern::script::CliPolicy {
+    if !pack.has("cli") {
+        return bern::script::CliPolicy::deny_all().with_label(pack.id.clone());
+    }
+    bern::script::CliPolicy::allow_only(CLI_ALLOWED_TARGETS.iter().copied())
+        .allow_state_only(CLI_ALLOWED_STATE_FIELDS.iter().copied())
+        .with_label(pack.id.clone())
+}
 
 /// The plugin market's index.
 pub const INDEX: &str = "https://raw.githubusercontent.com/MCDFsteve/enji-plugins/main/plugins.json";
@@ -83,16 +226,65 @@ pub fn indexes() -> Vec<String> {
     indexes
 }
 
+fn is_http_url(address: &str) -> bool {
+    address.starts_with("http://") || address.starts_with("https://")
+}
+
+/// Resolve a package address relative to `index`.
+/// An HTTP/HTTPS index may only resolve to an HTTP/HTTPS URL, never a local file path or `file://`.
+pub fn resolve_package(index: &str, path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return None;
+    }
+    if is_http_url(index) {
+        if path.contains('\\') {
+            return None;
+        }
+        if is_http_url(path) {
+            return Some(path.to_string());
+        }
+        if path.contains("://") || path.starts_with("//") {
+            return None;
+        }
+        if path.starts_with('/') {
+            let scheme_end = index.find("://")?;
+            let after_scheme = &index[scheme_end + 3..];
+            let origin_end = after_scheme
+                .find(['/', '?', '#'])
+                .map(|i| scheme_end + 3 + i)
+                .unwrap_or(index.len());
+            return Some(format!("{}{path}", &index[..origin_end]));
+        }
+        let base = index.split(['?', '#']).next().unwrap_or(index);
+        let scheme_end = base.find("://")?;
+        let slash = base[scheme_end + 3..].rfind('/').map(|i| scheme_end + 3 + i);
+        return Some(match slash {
+            Some(at) => format!("{}/{path}", &base[..at]),
+            None => format!("{base}/{path}"),
+        });
+    }
+    if is_http_url(path) {
+        return Some(path.to_string());
+    }
+    if path.contains("://") {
+        return None;
+    }
+    if Path::new(path).is_absolute() {
+        return Some(path.to_string());
+    }
+    match Path::new(index).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            Some(parent.join(path).to_string_lossy().into_owned())
+        }
+        _ => Some(path.to_string()),
+    }
+}
+
 /// An address beside `index`: relative paths are taken from the index's
 /// folder.
 pub fn beside(index: &str, path: &str) -> String {
-    if path.contains("://") || path.starts_with('/') {
-        return path.to_string();
-    }
-    match index.rfind('/') {
-        Some(at) => format!("{}/{}", &index[..at], path),
-        None => path.to_string(),
-    }
+    resolve_package(index, path).unwrap_or_default()
 }
 
 /// What an index lists.
@@ -104,9 +296,10 @@ pub fn listings(index: &str, text: &str) -> Vec<Listing> {
         .flatten()
         .filter_map(|entry| {
             let pack = Pack::from_json(entry).ok()?;
-            let package = Some(manifest::text(entry, "package")).filter(|package| !package.is_empty())?;
+            let raw_package = manifest::text(entry, "package");
+            let package = resolve_package(index, &raw_package)?;
             let sha256 = Some(manifest::text(entry, "sha256")).filter(|hash| !hash.is_empty());
-            Some(Listing { pack, package: beside(index, &package), sha256 })
+            Some(Listing { pack, package, sha256 })
         })
         .collect()
 }
@@ -174,18 +367,76 @@ fn storage_path() -> PathBuf {
     store::dir().join("plugin-storage.json")
 }
 
+fn read_storage_unlocked() -> Value {
+    let Ok(file) = std::fs::File::open(storage_path()) else {
+        return json!({});
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_STORAGE_FILE_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_STORAGE_FILE_BYTES
+    {
+        return json!({});
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
 fn storage() -> Value {
-    std::fs::read(storage_path()).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_storage_unlocked()
+}
+
+fn write_storage_atomic(all: &Value) {
+    let dir = store::dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = storage_path();
+    let seq = STORAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("plugin-storage.{}.{seq}.tmp", std::process::id()));
+    let write_res = std::fs::write(&tmp, all.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn keep(id: &str, key: &str, value: &str) {
-    let mut all = storage();
+    if key.len() > MAX_STORAGE_KEY_BYTES || value.len() > MAX_STORAGE_VALUE_BYTES {
+        return;
+    }
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_storage_unlocked();
     if !all[id].is_object() {
         all[id] = json!({});
     }
-    all[id][key] = Value::String(value.to_string());
-    let _ = std::fs::create_dir_all(store::dir());
-    let _ = std::fs::write(storage_path(), all.to_string());
+    let Some(bucket) = all[id].as_object_mut() else {
+        return;
+    };
+    if !bucket.contains_key(key) && bucket.len() >= MAX_STORAGE_KEYS_PER_PLUGIN {
+        return;
+    }
+    let current_bytes: usize = bucket
+        .iter()
+        .filter(|(k, _)| k.as_str() != key)
+        .map(|(k, v)| k.len() + v.as_str().map_or(0, str::len))
+        .sum();
+    if current_bytes.saturating_add(key.len()).saturating_add(value.len()) > MAX_STORAGE_PLUGIN_BYTES {
+        return;
+    }
+    bucket.insert(key.to_string(), Value::String(value.to_string()));
+    write_storage_atomic(&all);
+}
+
+pub(super) fn clear_storage(id: &str) {
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_storage_unlocked();
+    if let Some(root) = all.as_object_mut()
+        && root.remove(id).is_some()
+    {
+        write_storage_atomic(&all);
+    }
 }
 
 impl Plugins {
@@ -204,10 +455,8 @@ impl Plugins {
     fn run(&mut self, pack: Pack, folder: &Path) -> Result<(), String> {
         pack.check_compatibility()?;
         let script = std::fs::read_to_string(folder.join(&pack.main)).map_err(|e| format!("读不了插件「{}」的脚本：{e}", pack.name))?;
-        let context = bern::script::Context::with_policy(
-            bern::script::CliPolicy::allow_all().with_label(pack.id.clone()),
-        )
-        .map_err(|e| format!("插件「{}」启动失败：{e}", pack.name))?;
+        let context = bern::script::Context::with_policy(cli_policy(&pack))
+            .map_err(|e| format!("插件「{}」启动失败：{e}", pack.name))?;
         // Bind replies to this instance independently of the transport's evaluation id.
         let prefix = format!("{:032x}:", rand::random::<u128>());
         let config = bridge::json_string(&json!({

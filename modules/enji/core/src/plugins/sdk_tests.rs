@@ -156,12 +156,66 @@ fn sdk_calls_and_host_checks_keep_write_permissions_and_tokens_distinct() {
 }
 
 #[test]
-fn bern_cli_is_exposed_and_advertised_as_supported() {
+fn bern_cli_is_exposed_and_policy_enforces_cli_permission() {
     let mut plugins = Plugins::default();
     let script = "ui.toast([enji.supports('bern.cli'), typeof bern, typeof bern.cli].join('/'));";
     run(&mut plugins, declaration("sdk.cli", &[]), script);
     let calls = drain(&mut plugins);
     assert!(calls.contains(&("sdk.cli".into(), Call::Toast("true/object/function".into()))));
+
+    // Without explicit `cli` permission, every CLI target is denied.
+    let no_cli = Pack::from_json(&declaration("sdk.nocli", &["playback_control"])).unwrap();
+    let denied = cli_policy(&no_cli);
+    assert!(!denied.allows_target("state", bern::script::CliTargetKind::State));
+    assert!(!denied.allows_target("enji.toggle", bern::script::CliTargetKind::EngineCommand));
+
+    // With explicit `cli` permission, allowlisted targets work while all privileged,
+    // UI-automation, upload/download, and secret/path surfaces remain fail-closed.
+    let with_cli = Pack::from_json(&declaration("sdk.withcli", &["cli"])).unwrap();
+    let policy = cli_policy(&with_cli);
+    assert!(policy.allows_target("state", bern::script::CliTargetKind::State));
+    assert!(policy.allows_target("ui.language", bern::script::CliTargetKind::SessionCommand));
+    assert!(policy.allows_target("enji.toggle", bern::script::CliTargetKind::EngineCommand));
+    assert!(policy.allows_target("search.search", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("ui.click", bern::script::CliTargetKind::SessionCommand));
+    assert!(!policy.allows_target("window.close", bern::script::CliTargetKind::SessionCommand));
+    assert!(!policy.allows_target("enji.export_runtime_logs", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("enji.import_plugin", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("enji.upload_playlist_cover", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("enji.set_songs", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("enji.sign_out", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("enji.remove_account", bern::script::CliTargetKind::EngineCommand));
+    assert!(!policy.allows_target("shell.set_module", bern::script::CliTargetKind::EngineCommand));
+    assert!(policy.allows_state_field("playing"));
+    assert!(policy.allows_state_field("enji.lyric_now"));
+    assert!(!policy.allows_state_field("cookie_file"));
+    assert!(!policy.allows_state_field("enji.cookie_file"));
+    assert!(!policy.allows_state_field("local"));
+    assert!(!policy.allows_state_field("enji.local"));
+    assert!(!policy.allows_state_field("current"));
+    assert!(!policy.allows_state_field("enji.queue"));
+    assert!(!policy.allows_state_field("together_link"));
+}
+
+#[test]
+fn remote_index_cannot_resolve_to_local_files_and_manifest_rejects_reserved_names() {
+    assert_eq!(
+        resolve_package("https://host/repo/plugins.json", "/etc/passwd").as_deref(),
+        Some("https://host/etc/passwd")
+    );
+    assert!(resolve_package("https://host/repo/plugins.json", "file:///etc/passwd").is_none());
+    assert!(resolve_package("https://host/repo/plugins.json", "//evil.example/a.enj").is_none());
+    assert!(resolve_package("https://host/repo/plugins.json", r"C:\Windows\win.ini").is_none());
+
+    let long_id = "a".repeat(129);
+    for bad_id in ["CON", "nul.plugin", "trailing.", long_id.as_str()] {
+        assert!(Pack::from_json(&declaration(bad_id, &[])).is_err(), "id should fail: {bad_id}");
+    }
+    for bad_main in ["CON.js", "dir/aux.js", "trailing.js.", "main.js "] {
+        let mut p = declaration("ok.id", &[]);
+        p["main"] = json!(bad_main);
+        assert!(Pack::from_json(&p).is_err(), "main should fail: {bad_main}");
+    }
 }
 
 #[test]

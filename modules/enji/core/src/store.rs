@@ -3,26 +3,58 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "watchos", test))]
 use std::path::Component;
 
 pub use enji_kit::store::{cookie, dir};
 
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn cookie_path() -> PathBuf {
     dir().join("cookie.txt")
 }
 
-pub fn save_cookie(cookie: &str) -> std::io::Result<()> {
-    fs::create_dir_all(dir())?;
-    fs::write(cookie_path(), cookie)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(cookie_path(), fs::Permissions::from_mode(0o600))?;
+/// Write sensitive file contents atomically (`tmp + rename`). On Unix, the
+/// temporary file is created directly with `0o600` permissions before any
+/// secret bytes are written to avoid a world-readable TOCTOU window.
+pub(crate) fn write_secret_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret");
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    Ok(())
+    write_res
+}
+
+pub fn save_cookie(cookie: &str) -> std::io::Result<()> {
+    write_secret_file(&cookie_path(), cookie.as_bytes())
 }
 
 /// The settings saved last, if any.

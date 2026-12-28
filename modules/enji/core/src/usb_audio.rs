@@ -271,7 +271,7 @@ mod android {
                 ENCODING_PCM_FLOAT => Encoding::F32,
                 _ => continue,
             };
-            if channels == i32::from(CHANNELS) {
+            if channels == i32::from(CHANNELS) && rate > 0 {
                 let format = Format { rate: rate as u32, encoding, untouched: behavior == MIXER_BEHAVIOR_BIT_PERFECT };
                 offered.push((format, env.new_global_ref(&mixer)?));
             }
@@ -292,8 +292,17 @@ mod android {
         // outlives it, and only this thread reads it while it runs. `audio`
         // holds `frames` frames of the stream's format.
         unsafe {
+            if context.is_null() || audio.is_null() || frames <= 0 {
+                return AAUDIO_CALLBACK_RESULT_CONTINUE;
+            }
             let feed = &mut *context.cast::<Feed>();
-            let bytes = frames as usize * usize::from(CHANNELS) * feed.encoding.bytes();
+            let Some(bytes) = usize::try_from(frames)
+                .ok()
+                .and_then(|f| f.checked_mul(usize::from(CHANNELS)))
+                .and_then(|samples| samples.checked_mul(feed.encoding.bytes()))
+            else {
+                return AAUDIO_CALLBACK_RESULT_CONTINUE;
+            };
             fill(feed.encoding, &mut feed.mixer, std::slice::from_raw_parts_mut(audio.cast::<u8>(), bytes));
         }
         AAUDIO_CALLBACK_RESULT_CONTINUE
@@ -303,7 +312,9 @@ mod android {
     /// audio thread, which looks now and then.
     unsafe extern "C" fn failed(_: *mut c_void, context: *mut c_void, _: i32) {
         // SAFETY: as in `data`; this only reads the flag behind the feed.
-        unsafe { (*context.cast::<Feed>()).lost.store(true, Ordering::Relaxed) };
+        if !context.is_null() {
+            unsafe { (*context.cast::<Feed>()).lost.store(true, Ordering::Relaxed) };
+        }
     }
 
     /// The DAC with a stream of one format open on it.

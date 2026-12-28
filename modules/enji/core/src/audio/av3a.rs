@@ -21,11 +21,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
+
+static ASSET_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Official plugin ID that activates AV3A (臻音全景声) playback and owns the
 /// downloaded normative asset files.
@@ -184,7 +186,7 @@ fn asset_urls(file: &str) -> [String; 4] {
 async fn download_asset(http: &reqwest::Client, spec: AssetSpec) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for url in asset_urls(spec.file) {
-        let response = match http
+        let mut response = match http
             .get(&url)
             .timeout(Duration::from_secs(15))
             .send()
@@ -211,18 +213,38 @@ async fn download_asset(http: &reqwest::Client, spec: AssetSpec) -> Result<Vec<u
         }
         if response
             .content_length()
-            .is_some_and(|len| len > (spec.len as u64).saturating_mul(2))
+            .is_some_and(|len| len > spec.len as u64)
         {
             last_err = "文件大小超出预期".into();
             continue;
         }
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes.to_vec(),
-            Err(err) => {
-                last_err = err.without_url().to_string();
-                continue;
+        let mut bytes = Vec::with_capacity(spec.len);
+        let mut exceeded = false;
+        let mut read_err = None;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.len() > spec.len.saturating_sub(bytes.len()) {
+                        exceeded = true;
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    read_err = Some(err.without_url().to_string());
+                    break;
+                }
             }
-        };
+        }
+        if exceeded {
+            last_err = "文件大小超出预期".into();
+            continue;
+        }
+        if let Some(err) = read_err {
+            last_err = err;
+            continue;
+        }
         if looks_like_html(&bytes) {
             last_err = "返回了 HTML 内容".into();
             continue;
@@ -258,8 +280,12 @@ pub(crate) async fn ensure_assets(http: &reqwest::Client, dir: PathBuf) -> Resul
             continue;
         }
         let bytes = download_asset(http, spec).await?;
-        let part = dir.join(format!(".{}.part", spec.file));
-        fs::write(&part, &bytes).map_err(|e| format!("写入 {} 失败：{e}", spec.file))?;
+        let seq = ASSET_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let part = dir.join(format!(".{}.{}.{seq}.part", spec.file, std::process::id()));
+        if let Err(e) = fs::write(&part, &bytes) {
+            let _ = fs::remove_file(&part);
+            return Err(format!("写入 {} 失败：{e}", spec.file));
+        }
         fs::rename(&part, &target).map_err(|e| {
             let _ = fs::remove_file(&part);
             format!("保存 {} 失败：{e}", spec.file)

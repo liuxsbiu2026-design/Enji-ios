@@ -7,17 +7,54 @@ use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+static FONT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
 /// Whether a filename stored in `settings.json` is a safe single path segment.
 fn is_safe_file_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
+        && !name.ends_with(['.', ' '])
+        && !name.starts_with(' ')
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !name.chars().any(char::is_control)
+        && !is_windows_reserved_name(name)
 }
 
 /// Deduplicate family names case-insensitively while preserving first-seen order.
@@ -362,12 +399,25 @@ pub(super) fn import_font_file(
     let bytes = match bern::files::read(trimmed) {
         Ok(bytes) => bytes,
         Err(err) if err.code == "invalid_url" => {
-            fs::read(trimmed).map_err(|io| format!("读取字体文件失败：{io}"))?
+            let file = fs::File::open(trimmed).map_err(|io| format!("读取字体文件失败：{io}"))?;
+            if let Ok(meta) = file.metadata()
+                && meta.len() > MAX_FONT_BYTES as u64
+            {
+                return Err("字体文件过大（不能超过 64 MB）".into());
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_FONT_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|io| format!("读取字体文件失败：{io}"))?;
+            buf
         }
         Err(err) => return Err(format!("读取字体文件失败：{}", err.message)),
     };
     if bytes.is_empty() {
         return Err("字体文件为空".into());
+    }
+    if bytes.len() > MAX_FONT_BYTES {
+        return Err("字体文件过大（不能超过 64 MB）".into());
     }
 
     let display_name = bern::files::name(trimmed).or_else(|| {
@@ -431,7 +481,11 @@ pub(super) fn import_font_file(
         }
     };
 
-    if let Err(e) = fs::write(&dest_path, &bytes) {
+    let seq = FONT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = fs::write(&tmp_path, &bytes).and_then(|()| fs::rename(&tmp_path, &dest_path));
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
         restore_replaced(&replaced_paths);
         return Err(format!("保存字体文件失败：{e}"));
     }
@@ -540,6 +594,9 @@ mod tests {
             "custom_fonts": [
                 { "file": "wenkai.ttf", "families": ["LXGW WenKai", "LXGW WenKai"] },
                 { "file": "../escape.ttf", "families": ["Bad"] },
+                { "file": "C:drive.ttf", "families": ["BadDrive"] },
+                { "file": "CON.ttf", "families": ["BadReserved"] },
+                { "file": "trailing.ttf.", "families": ["BadDot"] },
                 { "file": "mono.otf", "family": "JetBrains Mono" },
                 { "file": "wenkai.ttf", "families": ["Duplicate"] }
             ]

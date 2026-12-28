@@ -9,11 +9,22 @@ use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 /// How many covers are kept; the oldest go first.
 const KEPT: usize = 300;
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const COVER_TIMEOUT: Duration = Duration::from_secs(15);
+static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
 
 /// Beside the local songs' covers, which a scan tidies away unless a song
 /// uses them.
@@ -30,7 +41,7 @@ fn path_of(url: &str) -> PathBuf {
 pub fn localized(mut song: Song) -> Song {
     for picture in [&mut song.cover, &mut song.artwork] {
         let path = path_of(&picture.url);
-        if picture.url.starts_with("http") && path.is_file() {
+        if is_http_url(&picture.url) && path.is_file() {
             picture.url = crate::local::file_url(&path);
         }
     }
@@ -51,7 +62,7 @@ pub fn prefetch(http: &reqwest::Client, songs: &[Song]) {
         let mut fetching = fetching().lock().unwrap_or_else(|e| e.into_inner());
         for song in songs {
             for url in [&song.artwork.url, &song.cover.url] {
-                if url.starts_with("http") && !path_of(url).is_file() && fetching.insert(url.clone()) {
+                if is_http_url(url) && !path_of(url).is_file() && fetching.insert(url.clone()) {
                     wanted.push(url.clone());
                 }
             }
@@ -63,22 +74,37 @@ pub fn prefetch(http: &reqwest::Client, songs: &[Song]) {
     let http = http.clone();
     tokio::spawn(async move {
         for url in wanted {
-            let got = async { http.get(&url).send().await?.error_for_status()?.bytes().await };
-            if let Ok(bytes) = got.await
-                && !bytes.is_empty()
-            {
+            let bytes = fetch_bounded(&http, &url).await;
+            if let Some(bytes) = bytes {
                 let path = path_of(&url);
-                let partial = path.with_extension("part");
+                let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                let partial = path.with_extension(format!("{}.{seq}.part", std::process::id()));
                 let _ = std::fs::create_dir_all(dir());
                 // Whole or not at all: a cover is read only once it is in place.
-                if std::fs::write(&partial, &bytes).is_ok() {
-                    let _ = std::fs::rename(&partial, &path);
+                let write_res = std::fs::write(&partial, &bytes).and_then(|()| std::fs::rename(&partial, &path));
+                if write_res.is_err() {
+                    let _ = std::fs::remove_file(&partial);
                 }
             }
             fetching().lock().unwrap_or_else(|e| e.into_inner()).remove(&url);
         }
         tidy();
     });
+}
+
+async fn fetch_bounded(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let mut response = http.get(url).timeout(COVER_TIMEOUT).send().await.ok()?.error_for_status().ok()?;
+    if response.content_length().is_some_and(|len| len > MAX_COVER_BYTES as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_COVER_BYTES.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// Keep the newest covers only.

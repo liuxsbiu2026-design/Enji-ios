@@ -841,8 +841,15 @@ fn stream_cache_dir() -> PathBuf {
 /// Remove orphaned temporary stream files left behind by a previous abnormal exit.
 pub fn cleanup_stream_cache() {
     for dir in [stream_cache_dir(), std::env::temp_dir().join("enji-stream-cache")] {
+        let Ok(meta) = fs::symlink_metadata(&dir) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
             let path = entry.path();
             if path
                 .file_name()
@@ -883,16 +890,36 @@ impl Backing {
 fn create_temp_stream_file() -> io::Result<(File, Backing)> {
     let pid = std::process::id();
     let seq = STREAM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("stream-{pid}-{seq}.tmp");
+    let nonce: u64 = rand::random();
+    let name = format!("stream-{pid}-{seq}-{nonce:016x}.tmp");
     let dirs = [stream_cache_dir(), std::env::temp_dir().join("enji-stream-cache")];
     let mut last_err = None;
     for dir in dirs {
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            last_err = Some(io::Error::other("refusing non-directory or symlinked stream cache"));
+            continue;
+        }
         if let Err(err) = fs::create_dir_all(&dir) {
             last_err = Some(err);
             continue;
         }
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            last_err = Some(io::Error::other("refusing non-directory or symlinked stream cache"));
+            continue;
+        }
         let path = dir.join(&name);
-        match OpenOptions::new().create_new(true).write(true).read(true).open(&path) {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
             Ok(file) => return Ok((file, Backing::Temp(Arc::new(TempStreamFile { path })))),
             Err(err) => last_err = Some(err),
         }

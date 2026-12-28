@@ -31,10 +31,11 @@ const FIRST_FALLBACK_REPORT: i64 = 2023;
 const FIRST_HISTORY_YEAR: i64 = 2017;
 const MAX_REPORT_YEAR: i64 = 2100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_PROBE_BODY_BYTES: usize = 512 * 1024;
 
 fn mobile_eapi_option() -> ncm_api_rs::RequestOption {
     let mut opt = enji_kit::request_option(CryptoType::Eapi);
-    let base = enji_kit::store::cookie().unwrap_or_default();
+    let base = enji_kit::cookie().unwrap_or_default();
     let trimmed = base.trim().trim_end_matches(';');
     let cookie = if trimmed.is_empty() {
         format!("os=iphone; appver={REPORT_APPVER}")
@@ -233,13 +234,29 @@ async fn is_live_report_page(http: &reqwest::Client, url: &str) -> bool {
     if let Some(ip) = enji_kit::real_ip_header() {
         req = req.header("X-Real-IP", &ip).header("X-Forwarded-For", &ip);
     }
-    let Ok(resp) = req.send().await else {
+    let Ok(mut resp) = req.send().await else {
         return false;
     };
     if !resp.status().is_success() {
         return false;
     }
-    let Ok(text) = resp.text().await else {
+    if resp.content_length().is_some_and(|len| len > MAX_PROBE_BODY_BYTES as u64) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() > MAX_PROBE_BODY_BYTES.saturating_sub(bytes.len()) {
+                    return false;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
         return false;
     };
     is_live_report_html(&text)
@@ -468,6 +485,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 fn is_netease_music_host(https_url: &str) -> bool {
+    if https_url.chars().any(|c| c.is_control() || c.is_whitespace()) || https_url.contains('\\') {
+        return false;
+    }
     let Some(rest) = https_url.strip_prefix("https://") else {
         return false;
     };
@@ -475,11 +495,26 @@ fn is_netease_music_host(https_url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    }
+    .to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    {
+        return false;
+    }
     host == "music.163.com" || host.ends_with(".music.163.com")
 }
 
@@ -662,6 +697,9 @@ mod tests {
     fn rejects_untrusted_hosts_and_userinfo_spoofing() {
         assert!(resolve_report_url("https://music.163.com@evil.com/st/year2026").is_none());
         assert!(resolve_report_url("https://notmusic.163.com/st/year2026").is_none());
+        assert!(resolve_report_url(r"https://evil.com\.music.163.com/st/year2026").is_none());
+        assert!(resolve_report_url("https://sg.music.163.com:badport/st/year2026").is_none());
+        assert!(resolve_report_url("https://sg.music.163.com/st/year2026\r\nX-Inject: 1").is_none());
         assert!(resolve_report_url("javascript:alert(1)").is_none());
         assert_eq!(
             resolve_report_url("http://sg.music.163.com/ur/year2026#top").as_deref(),

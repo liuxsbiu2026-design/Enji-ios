@@ -367,6 +367,27 @@ static PRELOADED_LIBRARY: Mutex<Option<local::Library>> = Mutex::new(None);
 static PRELOADED_DOWNLOADS: Mutex<Option<downloads::Index>> = Mutex::new(None);
 static PRELOADED_ACCOUNTS: Mutex<Option<accounts::AccountVault>> = Mutex::new(None);
 
+fn granted_cli_plugins() -> &'static Mutex<HashSet<String>> {
+    static GRANTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    GRANTED.get_or_init(Mutex::default)
+}
+
+fn set_cli_grant(id: &str, granted: bool) {
+    let mut guard = granted_cli_plugins().lock().unwrap_or_else(|e| e.into_inner());
+    if granted {
+        guard.insert(id.to_string());
+    } else {
+        guard.remove(id);
+    }
+}
+
+fn has_cli_grant(id: &str) -> bool {
+    granted_cli_plugins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id)
+}
+
 /// Whether the desktop shell initially opens on the local music page (NetEase
 /// disabled, or `modules.json` does not include `recommend`).
 fn starts_on_local_page(netease: bool) -> bool {
@@ -1118,6 +1139,7 @@ fn settings_value(state: &State) -> Value {
                         json!({
                             "playback_control": p.playback_control,
                             "audio_gain": p.audio_gain,
+                            "cli": has_cli_grant(&p.id),
                         }),
                     )
                 })
@@ -2348,7 +2370,7 @@ impl Worker {
             Job::Account { uid, nickname, avatar, cookie } => {
                 self.uid = uid;
                 self.account_sync_pending = false;
-                let active_cookie = cookie.or_else(store::cookie).unwrap_or_default();
+                let active_cookie = cookie.or_else(enji_kit::cookie).unwrap_or_default();
                 if self.accounts.upsert(uid, nickname, avatar, active_cookie, true) {
                     let _ = self.accounts.save();
                 }
@@ -3507,7 +3529,7 @@ impl Worker {
             }
             Job::OpenUpdateRelease => {
                 let url = self.shared.read(|s| {
-                    if s.update_url.starts_with("https://") {
+                    if update::is_trusted_release_url(&s.update_url) {
                         s.update_url.clone()
                     } else {
                         update::GITHUB_RELEASES_LATEST_URL.to_string()
@@ -4121,8 +4143,10 @@ impl Worker {
                 self.enabled_plugins.retain(|enabled| *enabled != id);
                 if on {
                     self.enabled_plugins.push(id.clone());
+                    set_cli_grant(&id, self.plugins.has_permission(&id, "cli"));
                     self.greet_plugins();
                 } else {
+                    set_cli_grant(&id, false);
                     self.hide_plugin_overlays(&id);
                 }
                 self.publish_plugins();
@@ -4133,6 +4157,7 @@ impl Worker {
             }
             Job::RemovePlugin(id) => {
                 let _ = self.plugins.set_running(&id, false);
+                set_cli_grant(&id, false);
                 self.hide_plugin_overlays(&id);
                 self.enabled_plugins.retain(|enabled| *enabled != id);
                 if id == audio::av3a::PLUGIN_ID {
@@ -4214,7 +4239,10 @@ impl Worker {
             }
             Job::CloseReport => {
                 let was_open = self.shared.read(|s| !s.report_url.is_empty());
-                self.shared.update(|s| s.report_url.clear());
+                self.shared.update(|s| {
+                    s.report_url.clear();
+                    s.cookie_file.clear();
+                });
                 #[cfg(target_os = "ios")]
                 if was_open {
                     self.audio.restore_playback_session();
@@ -4269,6 +4297,9 @@ impl Worker {
             Job::InstallPlugin(id) => {
                 let Some(listing) = self.listings.iter().find(|listing| listing.pack.id == id).cloned() else { return };
                 if let Err(message) = listing.pack.check_compatibility() { return self.shared.fail(message); }
+                let allow_local = plugins::indexes()
+                    .iter()
+                    .any(|idx| !idx.starts_with("http://") && !idx.starts_with("https://"));
                 let jobs = self.jobs.clone();
                 tokio::spawn(async move {
                     let package = if listing.package.starts_with("http://") || listing.package.starts_with("https://") {
@@ -4278,8 +4309,26 @@ impl Worker {
                             listing.sha256.as_deref(),
                         )
                         .await
+                    } else if allow_local {
+                        std::fs::File::open(&listing.package)
+                            .map_err(|e| e.to_string())
+                            .and_then(|file| {
+                                let mut bytes = Vec::new();
+                                file.take(plugins::PACKAGE_LIMIT + 1)
+                                    .read_to_end(&mut bytes)
+                                    .map_err(|e| e.to_string())?;
+                                if bytes.len() as u64 > plugins::PACKAGE_LIMIT {
+                                    return Err("插件包超过大小限制".into());
+                                }
+                                aimes_plugin_mirror_client::validate_zip_package_bytes(
+                                    &bytes,
+                                    listing.sha256.as_deref(),
+                                )
+                                .map_err(|e| e.to_string())?;
+                                Ok(bytes)
+                            })
                     } else {
-                        std::fs::read(&listing.package).map_err(|e| e.to_string())
+                        Err("远程插件索引不允许指向本地文件路径".into())
                     };
                     let result = package
                         .map_err(|e| format!("下载插件「{}」失败：{e}", listing.pack.name))
@@ -4292,9 +4341,14 @@ impl Worker {
                 tokio::task::spawn_blocking(move || {
                     let result = bern::files::open(&url)
                         .map_err(|e| format!("打不开插件包：{}", e.message))
-                        .and_then(|mut file| {
+                        .and_then(|file| {
                             let mut bytes = Vec::new();
-                            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                            file.take(plugins::PACKAGE_LIMIT + 1)
+                                .read_to_end(&mut bytes)
+                                .map_err(|e| e.to_string())?;
+                            if bytes.len() as u64 > plugins::PACKAGE_LIMIT {
+                                return Err("插件包超过大小限制（最大 16 MB）".into());
+                            }
                             Ok(bytes)
                         })
                         .and_then(|bytes| plugins::unpack(&bytes));
@@ -4309,13 +4363,17 @@ impl Worker {
                         let _ = self.plugins.set_running(&pack.id, false);
                         self.hide_plugin_overlays(&pack.id);
                         if !authorized {
+                            set_cli_grant(&pack.id, false);
                             self.enabled_plugins.retain(|id| id != &pack.id);
                             self.publish_plugins();
                             self.shared.update(|s| save_settings(s));
-                            return self.shared.tell(format!("插件「{}」申请了新的播放权限，请查看权限后重新启用", pack.name));
+                            return self.shared.tell(format!("插件「{}」申请了新的敏感权限，请查看权限后重新启用", pack.name));
                         }
                         if let Err(message) = self.plugins.set_running(&pack.id, true) {
+                            set_cli_grant(&pack.id, false);
                             self.shared.fail(message);
+                        } else {
+                            set_cli_grant(&pack.id, self.plugins.has_permission(&pack.id, "cli"));
                         }
                         self.greet_plugins();
                     }
@@ -4707,7 +4765,7 @@ impl Worker {
                     self.publish_history();
                 }
                 if on {
-                    if store::cookie().is_some() && (self.uid == 0 || self.account_sync_pending) {
+                    if enji_kit::cookie().is_some() && (self.uid == 0 || self.account_sync_pending) {
                         self.account_sync_pending = false;
                         self.fetch_account(false);
                     } else if self.playlists_requested || self.on_library_page {
@@ -4921,6 +4979,7 @@ impl Worker {
         self.http.get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)")
+                .connect_timeout(Duration::from_secs(10))
                 .pool_max_idle_per_host(2)
                 .pool_idle_timeout(Duration::from_secs(15))
                 .build()
@@ -5005,7 +5064,7 @@ impl Worker {
     fn ensure_online(&mut self) {
         if self.account_sync_pending {
             self.account_sync_pending = false;
-            if self.shared.read(|s| s.netease) && store::cookie().is_some() {
+            if self.shared.read(|s| s.netease) && enji_kit::cookie().is_some() {
                 self.fetch_account(false);
             }
         }
@@ -5708,6 +5767,9 @@ impl Worker {
         }));
         let (plugins, errors) = plugins::Plugins::start(&self.enabled_plugins);
         self.plugins = plugins;
+        for id in &self.enabled_plugins {
+            set_cli_grant(id, self.plugins.has_permission(id, "cli"));
+        }
         for message in errors {
             self.shared.fail(message);
         }
@@ -5968,23 +6030,54 @@ impl Worker {
 
     /// Read or download `song`'s cover for the system's now playing.
     fn fetch_now_artwork(&mut self, song: &Song) {
+        const MAX_LOCAL_ARTWORK_BYTES: u64 = 20 * 1024 * 1024;
+        const MAX_HTTP_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
         self.now_artwork = None;
         let (url, jobs, token) = (song.artwork.url.clone(), self.jobs.clone(), self.token);
         if url.starts_with("file:") {
             if let Some(path) = bern::files::file_path(&url) {
                 tokio::task::spawn_blocking(move || {
-                    if let Ok(bytes) = std::fs::read(path) {
-                        let _ = jobs.send(Job::NowArtwork { token, bytes: Arc::new(bytes) });
+                    if let Ok(file) = std::fs::File::open(path) {
+                        let mut bytes = Vec::new();
+                        if file.take(MAX_LOCAL_ARTWORK_BYTES + 1).read_to_end(&mut bytes).is_ok()
+                            && !bytes.is_empty()
+                            && bytes.len() as u64 <= MAX_LOCAL_ARTWORK_BYTES
+                        {
+                            let _ = jobs.send(Job::NowArtwork { token, bytes: Arc::new(bytes) });
+                        }
                     }
                 });
             }
-        } else if url.starts_with("http") {
+        } else if url.starts_with("https://") || url.starts_with("http://") {
             let http = self.http().clone();
             tokio::spawn(async move {
-                if let Ok(response) = http.get(&url).send().await.and_then(|r| r.error_for_status())
-                    && let Ok(bytes) = response.bytes().await
-                {
-                    let _ = jobs.send(Job::NowArtwork { token, bytes: Arc::new(bytes.to_vec()) });
+                let Ok(mut response) = http
+                    .get(&url)
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                else {
+                    return;
+                };
+                if response.content_length().is_some_and(|len| len > MAX_HTTP_ARTWORK_BYTES as u64) {
+                    return;
+                }
+                let mut bytes = Vec::new();
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if chunk.len() > MAX_HTTP_ARTWORK_BYTES.saturating_sub(bytes.len()) {
+                                return;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => return,
+                    }
+                }
+                if !bytes.is_empty() {
+                    let _ = jobs.send(Job::NowArtwork { token, bytes: Arc::new(bytes) });
                 }
             });
         }
@@ -8119,7 +8212,7 @@ impl Worker {
                 uid,
                 nickname,
                 avatar: raw_avatar,
-                cookie: store::cookie(),
+                cookie: enji_kit::cookie(),
             });
         });
     }
@@ -8313,6 +8406,8 @@ impl Worker {
                 let data = &r.body["data"][0];
                 let url = data["url"]
                     .as_str()
+                    .map(str::trim)
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
                     .map(str::to_string)
                     .ok_or_else(|| format!("《{}》暂时不能播放", song.name))?;
                 let preview = !data["freeTrialInfo"].is_null();
@@ -8356,11 +8451,26 @@ impl Worker {
                     level: SourceLevel::new(Some(key), None, false).with_fallback(fallback_key.clone()),
                 });
             }
-            let stream = Stream::new(normalization::response_length(&response));
+            const MAX_ONLINE_TRACK_BYTES: u64 = 1024 * 1024 * 1024;
+            let declared_len = normalization::response_length(&response);
+            if declared_len.is_some_and(|len| len > MAX_ONLINE_TRACK_BYTES) {
+                let _ = jobs.send(Job::Failed { token, message: format!("《{}》音频流超过大小限制", song.name) });
+                return;
+            }
+            let stream = Stream::new(declared_len);
             let _ = jobs.send(Job::Ready { token, stream: stream.clone(), preview, lines, format });
+            let mut received = 0u64;
             loop {
                 match response.chunk().await {
-                    Ok(Some(chunk)) if !stream.cancelled() => stream.push(&chunk),
+                    Ok(Some(chunk)) if !stream.cancelled() => {
+                        received = received.saturating_add(chunk.len() as u64);
+                        if received > MAX_ONLINE_TRACK_BYTES {
+                            stream.fail();
+                            let _ = jobs.send(Job::SourceIncomplete { token });
+                            break;
+                        }
+                        stream.push(&chunk);
+                    }
                     Ok(Some(_)) => return,
                     Ok(None) => {
                         stream.finish();
@@ -9226,7 +9336,7 @@ impl Worker {
         if self.account_sync_pending || self.uid <= 0 || !self.shared.read(|s| s.netease && s.report_listening) {
             return;
         }
-        let Some(cookie) = store::cookie() else { return };
+        let Some(cookie) = enji_kit::cookie() else { return };
         self.ensure_listens();
         let Some(logs) = self.listens.next_batch() else { return };
         let (http, jobs) = (self.http().clone(), self.jobs.clone());
@@ -10050,10 +10160,16 @@ fn medals_of(medals: &Value) -> Vec<Medal> {
 
 /// Send `logs` as the web player does: whether NetEase took them.
 async fn send_listens(http: &reqwest::Client, cookie: &str, logs: Vec<Value>) -> bool {
-    let csrf = cookie.split(';').find_map(|part| part.trim().strip_prefix("__csrf=")).unwrap_or("");
+    const MAX_LISTEN_RESP_BYTES: usize = 64 * 1024;
+    let csrf = cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("__csrf="))
+        .filter(|token| token.len() <= 128 && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .unwrap_or("");
     let form = ncm_api_rs::crypto::weapi(&json!({ "logs": Value::Array(logs).to_string(), "csrf_token": csrf }));
     let mut req = http
         .post(format!("{LOG_URL}?csrf_token={csrf}"))
+        .timeout(Duration::from_secs(15))
         .header("Cookie", cookie)
         .header("Referer", format!("{LOG_PAGE}/"))
         .header("Origin", LOG_PAGE)
@@ -10065,9 +10181,24 @@ async fn send_listens(http: &reqwest::Client, cookie: &str, logs: Vec<Value>) ->
         .form(&form)
         .send()
         .await;
-    let Ok(answer) = answer else { return false };
-    let text = answer.text().await.unwrap_or_default();
-    serde_json::from_str::<Value>(&text).is_ok_and(|said| said["code"].as_i64() == Some(200))
+    let Ok(mut answer) = answer else { return false };
+    if answer.content_length().is_some_and(|len| len > MAX_LISTEN_RESP_BYTES as u64) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() > MAX_LISTEN_RESP_BYTES.saturating_sub(bytes.len()) {
+                    return false;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
+    }
+    serde_json::from_slice::<Value>(&bytes).is_ok_and(|said| said["code"].as_i64() == Some(200))
 }
 
 /// A call to the room's service: what it answered in `data`, or its code

@@ -5,7 +5,7 @@ use enji_protocol::enji::{PluginAction, PluginChoice, PluginNumber, PluginOption
 use plugins::{Pack, SettingKind};
 
 pub(super) fn writes_granted(pack: &Pack, granted: impl Fn(&str) -> bool) -> bool {
-    ["playback_control", "audio_gain"].iter().all(|&p| !pack.has(p) || granted(p))
+    ["playback_control", "audio_gain", "cli"].iter().all(|&p| !pack.has(p) || granted(p))
 }
 
 fn same_track(a: &Song, b: &Song) -> bool {

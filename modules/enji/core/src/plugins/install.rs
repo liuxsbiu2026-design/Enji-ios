@@ -1,11 +1,12 @@
 //! Validate the real archive, stage it completely, then swap it for the previous version.
 
-use super::{Pack, dir, manifest::valid_id, settings, store};
+use super::{Pack, dir, manifest::{safe_path_segment, valid_id}, settings, store};
 use serde_json::Value;
 use std::{fs, io::{self, Read}, path::{Component, PathBuf}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 
-const PACKAGE_LIMIT: u64 = 16 << 20;
+pub(crate) const PACKAGE_LIMIT: u64 = 16 << 20;
 const MANIFEST_LIMIT: u64 = 256 << 10;
+const MAX_ARCHIVE_ENTRIES: usize = 1024;
 static INSTALL: Mutex<()> = Mutex::new(());
 
 /// Only the folder bearing this exact id may run under its permissions/settings namespace.
@@ -49,8 +50,14 @@ fn stage() -> io::Result<PathBuf> {
 
 fn install(package: &[u8], expected: Option<&Pack>) -> Result<Pack, String> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(package)).map_err(|_| "这不是 Enji 插件包（.enj）".to_owned())?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("插件包内文件数量过多，未安装".into());
+    }
     let pack = {
         let file = archive.by_name("pack.json").map_err(|_| "插件包里没有 pack.json".to_owned())?;
+        if file.is_symlink() {
+            return Err("插件包中的 pack.json 不能是符号链接".into());
+        }
         let mut bytes = Vec::new();
         file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MANIFEST_LIMIT { return Err("pack.json 太大".into()); }
@@ -70,8 +77,16 @@ fn install(package: &[u8], expected: Option<&Pack>) -> Result<Pack, String> {
         let mut total = 0;
         for i in 0..archive.len() {
             let file = archive.by_index(i).map_err(|e| e.to_string())?;
+            if file.is_symlink() {
+                return Err("插件包不能包含符号链接".into());
+            }
             let name = file.enclosed_name().ok_or_else(|| format!("插件包里有越出插件文件夹的路径：{}", file.name()))?;
-            if file.name().contains(['\\', ':', '\0']) || !name.components().all(|p| matches!(p, Component::Normal(_) | Component::CurDir)) {
+            let safe_components = name.components().all(|p| match p {
+                Component::Normal(part) => part.to_str().is_some_and(safe_path_segment),
+                Component::CurDir => true,
+                _ => false,
+            });
+            if file.name().contains(['\\', ':', '\0']) || !safe_components {
                 return Err("插件包中的路径不安全".into());
             }
             let path = new.join(name);
@@ -86,16 +101,41 @@ fn install(package: &[u8], expected: Option<&Pack>) -> Result<Pack, String> {
             total += io::copy(&mut file.take(PACKAGE_LIMIT - total + 1), &mut out).map_err(|e| e.to_string())?;
             if total > PACKAGE_LIMIT { return Err("插件包解开后太大".into()); }
         }
+        // Re-verify the extracted manifest on disk to defeat duplicate-entry or case-collision tricks.
+        let extracted_manifest = {
+            let mut bytes = Vec::new();
+            fs::File::open(new.join("pack.json"))
+                .map_err(|_| "解包后的插件缺少 pack.json".to_owned())?
+                .take(MANIFEST_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MANIFEST_LIMIT {
+                return Err("pack.json 太大".into());
+            }
+            let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("pack.json 不是有效的 JSON：{e}"))?;
+            Pack::from_json(&value)?
+        };
+        if extracted_manifest != pack {
+            return Err("插件包内存在冲突的 pack.json 声明，未安装".into());
+        }
         if !new.join(&pack.main).is_file() { return Err(format!("插件包里没有脚本 {}", pack.main)); }
         // Also reject a script the host could not read after starting an update.
         fs::read_to_string(new.join(&pack.main)).map_err(|e| format!("插件脚本不是可读的 UTF-8 文本：{e}"))?;
         let _lock = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
         let dest = dir().join(&pack.id);
-        let updating = dest.exists();
+        let updating = dest.symlink_metadata().is_ok();
         if updating {
-            let previous: Value = serde_json::from_reader(fs::File::open(dest.join("pack.json")).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("无法读取旧插件的 id：{e}"))?;
+            let meta = dest.symlink_metadata().map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("目标插件路径异常，拒绝覆盖".into());
+            }
+            let previous: Value = serde_json::from_reader(
+                fs::File::open(dest.join("pack.json"))
+                    .map_err(|e| e.to_string())?
+                    .take(MANIFEST_LIMIT),
+            )
+            .map_err(|e| format!("无法读取旧插件的 id：{e}"))?;
             if previous["id"].as_str().map(str::trim) != Some(pack.id.as_str()) { return Err("目标文件夹属于另一个插件".into()); }
             fs::rename(&dest, &old).map_err(|e| format!("无法暂存旧插件：{e}"))?;
         }
@@ -116,9 +156,24 @@ pub fn remove(id: &str) {
     if !valid_id(id) { return; }
     let _lock = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let folder = dir().join(id);
+    let Ok(meta) = folder.symlink_metadata() else {
+        settings::remove(id);
+        super::clear_storage(id);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
     // A case-insensitive filesystem may resolve a different spelling to another plugin.
-    if let Ok(file) = fs::File::open(folder.join("pack.json"))
-        && serde_json::from_reader::<_, Value>(file.take(MANIFEST_LIMIT)).ok().is_some_and(|p| p["id"].as_str().map(str::trim) != Some(id)) { return; }
+    if let Ok(file) = fs::File::open(folder.join("pack.json")) {
+        let Ok(parsed) = serde_json::from_reader::<_, Value>(file.take(MANIFEST_LIMIT)) else {
+            return;
+        };
+        if parsed["id"].as_str().map(str::trim) != Some(id) {
+            return;
+        }
+    }
     let _ = fs::remove_dir_all(folder);
     settings::remove(id);
+    super::clear_storage(id);
 }

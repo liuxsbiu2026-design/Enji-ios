@@ -90,8 +90,8 @@ platform = "ios"
 javascript = true
 channels = ["ipc"]
 web_ui = "web_ui"
-# One package for iOS 16 and iOS 17 and later.
-frontends = ["swiftui", "swiftui-16"]
+# Modern SwiftUI frontend for iOS 17+ (including iOS 27 / iPhone 17).
+frontends = ["swiftui"]
 
 [targets.tvos]
 platform = "tvos"

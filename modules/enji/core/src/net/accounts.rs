@@ -6,10 +6,13 @@ use crate::{convert, store};
 use enji_protocol::enji::SavedAccount;
 use ncm_api_rs::{ApiClient, CryptoType};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf};
+use std::{fs, io::Read, path::PathBuf, time::Duration};
 
 /// Maximum accepted image size for avatar / playlist cover uploads (5 MiB).
 pub(super) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_LBS_BODY_BYTES: usize = 64 * 1024;
+const LBS_TIMEOUT: Duration = Duration::from_secs(10);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_NOS_UPLOAD_HOST: &str = "https://nosup-hz1.127.net";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,26 +96,11 @@ impl AccountVault {
         })
     }
 
-    /// Persist atomically to `accounts.json` with `0o600` permissions on Unix.
+    /// Persist atomically to `accounts.json` with `0o600` permissions on Unix
+    /// created before writing any secret bytes.
     pub(super) fn save(&self) -> std::io::Result<()> {
-        let dir = store::dir();
-        fs::create_dir_all(&dir)?;
-        let path = Self::path();
-        let tmp = dir.join("accounts.json.tmp");
         let payload = self.to_json().to_string();
-        fs::write(&tmp, payload)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&tmp, &path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        store::write_secret_file(&Self::path(), payload.as_bytes())
     }
 
     pub(super) fn upsert(
@@ -250,7 +238,17 @@ pub(super) fn read_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     let bytes = match bern::files::read(trimmed) {
         Ok(bytes) => bytes,
         Err(err) if err.code == "invalid_url" => {
-            fs::read(trimmed).map_err(|io| format!("读取图片文件失败：{io}"))?
+            let file = fs::File::open(trimmed).map_err(|io| format!("读取图片文件失败：{io}"))?;
+            if let Ok(meta) = file.metadata()
+                && meta.len() > MAX_IMAGE_BYTES as u64
+            {
+                return Err("图片大小不能超过 5 MB".into());
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|io| format!("读取图片文件失败：{io}"))?;
+            buf
         }
         Err(err) => return Err(format!("读取图片文件失败：{}", err.message)),
     };
@@ -424,6 +422,88 @@ fn json_id_to_string(value: &Value) -> Option<String> {
     None
 }
 
+fn is_safe_nos_bucket(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && bucket.len() <= 64
+        && bucket != "."
+        && bucket != ".."
+        && !bucket.contains("..")
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_nos_object_key(key: &str) -> bool {
+    let clean = key.trim_start_matches('/');
+    !clean.is_empty()
+        && clean.len() <= 1024
+        && !clean.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !clean.contains(['?', '#', '\\'])
+        && !clean.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// Validate a NOS upload origin returned by NetEase LBS so `x-nos-token` and
+/// image bytes are never sent to arbitrary or spoofed third-party hosts.
+fn sanitize_nos_upload_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['\\', '?', '#', '@'])
+    {
+        return None;
+    }
+    let authority = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    if authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.parse::<u16>().is_err() {
+                return None;
+            }
+            (h, Some(p))
+        }
+        None => (authority, None),
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+        || lower.contains("..")
+        || !lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    let trusted = lower.ends_with(".127.net")
+        || lower.ends_with(".126.net")
+        || lower.ends_with(".163.com");
+    if !trusted {
+        return None;
+    }
+    Some(match port {
+        Some(p) => format!("https://{lower}:{p}"),
+        None => format!("https://{lower}"),
+    })
+}
+
+async fn read_bounded_text(mut resp: reqwest::Response, limit: usize) -> Option<String> {
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Upload an image directly to NetEase NOS (`yyimgs`), intentionally skipping
 /// `/upload/img/op` so animated WebP / GIF frames are preserved intact.
 pub(super) async fn upload_image_direct(
@@ -454,12 +534,14 @@ pub(super) async fn upload_image_direct(
     let result = &alloc.body["result"];
     let bucket = result["bucket"]
         .as_str()
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| is_safe_nos_bucket(s))
         .unwrap_or("yyimgs");
     let object_key = result["objectKey"]
         .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| api_error(&alloc.body, "未获取到图片上传路径"))?;
+        .map(str::trim)
+        .filter(|s| is_safe_nos_object_key(s))
+        .ok_or_else(|| api_error(&alloc.body, "未获取到有效的图片上传路径"))?;
     let token = result["token"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -467,28 +549,16 @@ pub(super) async fn upload_image_direct(
     let doc_id = json_id_to_string(&result["docId"])
         .ok_or_else(|| api_error(&alloc.body, "未获取到图片编号"))?;
 
-    // Step 2: Query NOS LBS for the nearest upload host (prefer HTTPS).
+    // Step 2: Query NOS LBS for the nearest upload host (HTTPS + NetEase domain allowlist).
     let lbs_url = format!("https://wanproxy.127.net/lbs?version=1.0&bucketname={bucket}");
-    let upload_host = match http.get(&lbs_url).send().await {
-        Ok(resp) if resp.status().is_success() => resp
-            .text()
+    let upload_host = match http.get(&lbs_url).timeout(LBS_TIMEOUT).send().await {
+        Ok(resp) if resp.status().is_success() => read_bounded_text(resp, MAX_LBS_BODY_BYTES)
             .await
-            .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|val| {
                 val["upload"]
                     .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-                    .map(|s| {
-                        let upgraded = s.strip_prefix("http://").map_or_else(
-                            || s.to_string(),
-                            |rest| format!("https://{rest}"),
-                        );
-                        upgraded.trim_end_matches('/').to_string()
-                    })
+                    .and_then(|arr| arr.iter().find_map(|v| v.as_str().and_then(sanitize_nos_upload_host)))
             })
             .unwrap_or_else(|| DEFAULT_NOS_UPLOAD_HOST.to_string()),
         _ => DEFAULT_NOS_UPLOAD_HOST.to_string(),
@@ -499,6 +569,7 @@ pub(super) async fn upload_image_direct(
     let upload_url = format!("{upload_host}/{bucket}/{clean_key}?offset=0&complete=true&version=1.0");
     let resp = http
         .post(&upload_url)
+        .timeout(UPLOAD_TIMEOUT)
         .header("x-nos-token", token)
         .header("Content-Type", meta.mime)
         .body(bytes)
@@ -677,5 +748,31 @@ mod tests {
         assert!(inspect_image(b"not an image").is_err());
         let oversized = vec![0xFFu8; MAX_IMAGE_BYTES + 1];
         assert!(inspect_image(&oversized).is_err());
+    }
+
+    #[test]
+    fn nos_upload_validation_blocks_ssrf_and_path_injection() {
+        assert_eq!(
+            sanitize_nos_upload_host("http://nosup-hz1.127.net/").as_deref(),
+            Some("https://nosup-hz1.127.net")
+        );
+        assert_eq!(
+            sanitize_nos_upload_host("https://nosup-hz1.127.net:443").as_deref(),
+            Some("https://nosup-hz1.127.net:443")
+        );
+        assert!(sanitize_nos_upload_host("https://evil.example.com").is_none());
+        assert!(sanitize_nos_upload_host("https://nosup-hz1.127.net@evil.com").is_none());
+        assert!(sanitize_nos_upload_host(r"https://evil.com\.127.net").is_none());
+        assert!(sanitize_nos_upload_host("https://nosup-hz1.127.net/extra").is_none());
+        assert!(sanitize_nos_upload_host("http://127.0.0.1:8080").is_none());
+
+        assert!(is_safe_nos_bucket("yyimgs"));
+        assert!(!is_safe_nos_bucket("yyimgs&evil=1"));
+        assert!(!is_safe_nos_bucket("../secret"));
+
+        assert!(is_safe_nos_object_key("obj/12345.jpg"));
+        assert!(!is_safe_nos_object_key("../escape.jpg"));
+        assert!(!is_safe_nos_object_key("key?override=1"));
+        assert!(!is_safe_nos_object_key("key\\evil"));
     }
 }

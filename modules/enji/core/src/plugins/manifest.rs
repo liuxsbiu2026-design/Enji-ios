@@ -89,17 +89,79 @@ fn texts(value: &Value, key: &str) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
+pub(super) fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(super) fn safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.ends_with(['.', ' '])
+        && !segment.starts_with(' ')
+        && !segment.chars().any(char::is_control)
+        && !is_windows_reserved_name(segment)
+}
+
 pub(super) fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != ".." && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.ends_with('.')
+        && !is_windows_reserved_name(id)
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 // Backslashes and drive prefixes are unsafe even when an archive was prepared on Unix.
 fn local_file(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(['\\', ':', '\0'])
-        && !name.ends_with('/')
-        && Path::new(name).components().all(|p| matches!(p, Component::Normal(_) | Component::CurDir))
-        && Path::new(name).file_name().is_some()
+    if name.is_empty() || name.contains(['\\', ':', '\0']) || name.ends_with('/') {
+        return false;
+    }
+    let path = Path::new(name);
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return false;
+                };
+                if !safe_path_segment(part) {
+                    return false;
+                }
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    has_normal && path.file_name().is_some()
 }
 
 // minHostVersion is one stable release, not an expression or semver range.

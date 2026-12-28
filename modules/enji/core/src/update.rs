@@ -10,6 +10,34 @@ pub const GITHUB_RELEASES_LATEST_URL: &str =
     "https://github.com/MCDFsteve/Enji/releases/latest";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_API_BODY_BYTES: usize = 512 * 1024;
+
+/// Verify that a release URL points strictly to this project's GitHub releases.
+pub fn is_trusted_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['\\', '@'])
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return false,
+    };
+    if !authority.eq_ignore_ascii_case("github.com") {
+        return false;
+    }
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+    if path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    lower == "/mcdfsteve/enji/releases" || lower.starts_with("/mcdfsteve/enji/releases/")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -33,7 +61,7 @@ pub async fn fetch_latest(http: &reqwest::Client, current_version: &str) -> Resu
 }
 
 async fn fetch_via_api(http: &reqwest::Client, user_agent: &str) -> Option<Release> {
-    let resp = http
+    let mut resp = http
         .get(GITHUB_RELEASES_API)
         .header("User-Agent", user_agent)
         .header("Accept", "application/vnd.github+json")
@@ -44,8 +72,17 @@ async fn fetch_via_api(http: &reqwest::Client, user_agent: &str) -> Option<Relea
     if !resp.status().is_success() {
         return None;
     }
-    let text = resp.text().await.ok()?;
-    let json: Value = serde_json::from_str(&text).ok()?;
+    if resp.content_length().is_some_and(|len| len > MAX_API_BODY_BYTES as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if chunk.len() > MAX_API_BODY_BYTES.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let json: Value = serde_json::from_slice(&bytes).ok()?;
     let version = normalize_version(json["tag_name"].as_str()?);
     if parse_semver(&version).is_none() {
         return None;
@@ -54,7 +91,7 @@ async fn fetch_via_api(http: &reqwest::Client, user_agent: &str) -> Option<Relea
     let url = json["html_url"]
         .as_str()
         .map(str::trim)
-        .filter(|url| url.starts_with("https://"))
+        .filter(|url| is_trusted_release_url(url))
         .unwrap_or(GITHUB_RELEASES_LATEST_URL)
         .to_string();
     Some(Release { version, notes, url })
@@ -72,6 +109,9 @@ async fn fetch_via_redirect(http: &reqwest::Client, user_agent: &str) -> Option<
         return None;
     }
     let final_url = resp.url().as_str().to_string();
+    if !is_trusted_release_url(&final_url) {
+        return None;
+    }
     let version = parse_tag_from_url(&final_url)?;
     Some(Release {
         version,
@@ -234,5 +274,18 @@ mod tests {
             parse_tag_from_url("https://github.com/MCDFsteve/Enji/releases"),
             None
         );
+    }
+
+    #[test]
+    fn trusted_release_url_restricts_host_and_repository_path() {
+        assert!(is_trusted_release_url(GITHUB_RELEASES_LATEST_URL));
+        assert!(is_trusted_release_url(
+            "https://github.com/MCDFsteve/Enji/releases/tag/v0.7.7"
+        ));
+        assert!(!is_trusted_release_url("http://github.com/MCDFsteve/Enji/releases/tag/v0.7.7"));
+        assert!(!is_trusted_release_url("https://evil.example/MCDFsteve/Enji/releases/tag/v0.7.7"));
+        assert!(!is_trusted_release_url("https://github.com/other/repo/releases/tag/v0.7.7"));
+        assert!(!is_trusted_release_url("https://github.com@evil.example/MCDFsteve/Enji/releases"));
+        assert!(!is_trusted_release_url("https://github.com/MCDFsteve/Enji/releases/../../other"));
     }
 }

@@ -21,7 +21,14 @@ use std::{
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
+
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TRACK_BYTES: u64 = 1024 * 1024 * 1024;
+const COVER_TIMEOUT: Duration = Duration::from_secs(15);
+static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Where downloads go: the Music folder's `Enji` on a computer, the
 /// `Downloads` folder among the music the Files app shows on an iPhone,
@@ -65,13 +72,9 @@ pub struct Origin {
 #[derive(Default)]
 pub struct Index(HashMap<String, Origin>);
 
-fn index_path() -> PathBuf {
-    store::dir().join("downloads.json")
-}
-
 impl Index {
     pub fn load() -> Index {
-        let value: Value = fs::read(index_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let value: Value = enji_kit::store::read("downloads.json");
         let read = |entry: &Value, key: &str| entry[key].as_i64().unwrap_or(0);
         let mut map = HashMap::new();
         let mut relocated = Vec::new();
@@ -107,8 +110,7 @@ impl Index {
                 .iter()
                 .map(|(url, origin)| (url.clone(), json!({ "id": origin.id, "album": origin.album, "artist": origin.artist })))
                 .collect();
-            let _ = fs::create_dir_all(store::dir());
-            let _ = fs::write(index_path(), Value::Object(entries).to_string());
+            enji_kit::store::write("downloads.json", &Value::Object(entries));
         }
     }
 
@@ -199,6 +201,12 @@ pub fn remove_download(index: &mut Index, url: &str) -> Result<(), String> {
         if path.components().any(|c| matches!(c, Component::ParentDir)) || !path.starts_with(&root) {
             return Err("只能删除 Enji 下载目录中的文件".into());
         }
+        if let (Ok(canon_root), Some(parent)) = (fs::canonicalize(&root), path.parent())
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+            && !canon_parent.starts_with(&canon_root)
+        {
+            return Err("只能删除 Enji 下载目录中的文件".into());
+        }
         remove_file_safely(&path).map_err(|e| format!("删除本地文件失败：{e}"))?;
         let lrc_path = path.with_extension("lrc");
         if lrc_path != path {
@@ -224,6 +232,47 @@ pub fn remove_download(index: &mut Index, url: &str) -> Result<(), String> {
     Err("只能删除 Enji 下载的本地文件".into())
 }
 
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize a remote format/extension tag from NetEase (`data["type"]`) so it
+/// can never inject path separators, traversal sequences, or drive prefixes.
+fn sanitize_extension(raw: &str) -> String {
+    let ext = raw.trim().to_ascii_lowercase();
+    if !ext.is_empty() && ext.len() <= 10 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        ext
+    } else {
+        "mp3".to_string()
+    }
+}
+
 /// A file name for `song`: `Singers - Name`, without the characters file
 /// systems refuse, not too long.
 fn file_stem(song: &Song) -> String {
@@ -234,9 +283,15 @@ fn file_stem(song: &Song) -> String {
         .chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
         .collect();
+    let clean: String = clean.trim().trim_matches('.').chars().take(120).collect();
     let clean = clean.trim().trim_matches('.').to_string();
-    let clean: String = clean.chars().take(120).collect();
-    if clean.is_empty() { song.id.to_string() } else { clean }
+    if clean.is_empty() {
+        song.id.to_string()
+    } else if is_windows_reserved_stem(&clean) {
+        format!("_{clean}")
+    } else {
+        clean
+    }
 }
 
 /// `stem.extension` in `folder`, or `stem (2).extension` and so on when a
@@ -303,14 +358,15 @@ pub async fn fetch(
     let id = song.id.to_string();
     let response = crate::net::song_url(client, &song.name, &id, level).await?;
     let data = &response.body["data"][0];
-    let url = data["url"].as_str().filter(|url| !url.is_empty()).ok_or_else(|| format!("《{}》暂时不能下载", song.name))?;
+    let url = data["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .ok_or_else(|| format!("《{}》暂时不能下载", song.name))?;
     if !data["freeTrialInfo"].is_null() {
         return Err(format!("《{}》需要黑胶会员，只能试听，不能下载完整版", song.name));
     }
-    let extension = match data["type"].as_str().unwrap_or("mp3").to_lowercase().as_str() {
-        "" => "mp3".to_string(),
-        kind => kind.to_string(),
-    };
+    let extension = sanitize_extension(data["type"].as_str().unwrap_or("mp3"));
     let lines = client
         .lyric_new(&enji_kit::query().param("id", &id))
         .await
@@ -318,18 +374,17 @@ pub async fn fetch(
             lyrics::parse(r.body["lrc"]["lyric"].as_str().unwrap_or(""), r.body["tlyric"]["lyric"].as_str().unwrap_or(""))
         })
         .unwrap_or_default();
-    let cover = match song.artwork.url.starts_with("http") {
-        true => match http.get(&song.artwork.url).send().await.and_then(|r| r.error_for_status()) {
-            Ok(response) => response.bytes().await.ok().map(|bytes| bytes.to_vec()),
-            Err(_) => None,
-        },
-        false => None,
+    let cover = if song.artwork.url.starts_with("https://") || song.artwork.url.starts_with("http://") {
+        fetch_bounded_cover(http, &song.artwork.url).await
+    } else {
+        None
     };
 
     let folder = dir();
     fs::create_dir_all(&folder).map_err(|e| format!("建不了下载文件夹 {}：{e}", folder.display()))?;
     let stem = file_stem(song);
-    let partial = folder.join(format!(".{stem}.{extension}.part"));
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = folder.join(format!(".{stem}.{}.{seq}.{extension}.part", std::process::id()));
     let mut response = http
         .get(url)
         .send()
@@ -338,12 +393,21 @@ pub async fn fetch(
         .map_err(|e| format!("下载《{}》失败：{e}", song.name))?;
     // NetEase says the size too, for a response that does not.
     let length = response.content_length().filter(|&n| n > 0).or(data["size"].as_u64()).unwrap_or(0);
+    if length > MAX_TRACK_BYTES {
+        return Err(format!("《{}》音频文件超过大小限制", song.name));
+    }
     let mut file = fs::File::create(&partial).map_err(|e| format!("写不了 {}：{e}", partial.display()))?;
     let mut written = 0u64;
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
+                if written.saturating_add(chunk.len() as u64) > MAX_TRACK_BYTES {
+                    drop(file);
+                    let _ = fs::remove_file(&partial);
+                    return Err(format!("《{}》音频文件超过大小限制", song.name));
+                }
                 if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
                     let _ = fs::remove_file(&partial);
                     return Err(format!("写不了 {}：{e}", partial.display()));
                 }
@@ -354,6 +418,7 @@ pub async fn fetch(
             }
             Ok(None) => break,
             Err(e) => {
+                drop(file);
                 let _ = fs::remove_file(&partial);
                 return Err(format!("下载《{}》时中断：{e}", song.name));
             }
@@ -377,9 +442,47 @@ pub async fn fetch(
     Ok(path)
 }
 
+async fn fetch_bounded_cover(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let mut response = http.get(url).timeout(COVER_TIMEOUT).send().await.ok()?.error_for_status().ok()?;
+    if response.content_length().is_some_and(|len| len > MAX_COVER_BYTES as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_COVER_BYTES.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_extension_rejects_path_traversal_and_invalid_values() {
+        assert_eq!(sanitize_extension("FLAC"), "flac");
+        assert_eq!(sanitize_extension("av3a"), "av3a");
+        assert_eq!(sanitize_extension(""), "mp3");
+        assert_eq!(sanitize_extension("../evil"), "mp3");
+        assert_eq!(sanitize_extension("mp3/../../x"), "mp3");
+        assert_eq!(sanitize_extension("mp3\\..\\x"), "mp3");
+        assert_eq!(sanitize_extension("mp3:ads"), "mp3");
+    }
+
+    #[test]
+    fn file_stem_handles_reserved_names_and_truncated_trailing_dots() {
+        let song = |name: &str, artists: &str| {
+            crate::convert::song(&json!({ "id": 7, "name": name, "ar": [{ "name": artists }] }), 0, None)
+        };
+        assert_eq!(file_stem(&song("CON", "")), "_CON");
+        assert_eq!(file_stem(&song("nul.txt", "")), "_nul.txt");
+        let dotted = format!("{}.   {}", "a".repeat(119), "b".repeat(10));
+        let stem = file_stem(&song(&dotted, ""));
+        assert!(!stem.ends_with(['.', ' ']), "unexpected trailing char: {stem:?}");
+    }
 
     #[test]
     fn lyrics_keep_their_translation_as_a_second_line() {

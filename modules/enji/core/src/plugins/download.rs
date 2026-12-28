@@ -187,10 +187,16 @@ fn validate(resource: Resource<'_>, bytes: &[u8]) -> Result<(), String> {
         Resource::Package(expected) => {
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
                 .map_err(|_| "不是有效的 .enj 插件包".to_string())?;
+            if archive.len() > 1024 {
+                return Err("插件包内文件数量过多".into());
+            }
             let pack = {
                 let file = archive
                     .by_name("pack.json")
                     .map_err(|_| "插件包里没有 pack.json".to_string())?;
+                if file.is_symlink() {
+                    return Err("插件包中的 pack.json 不能是符号链接".into());
+                }
                 let mut data = Vec::new();
                 file.take(MANIFEST_LIMIT + 1)
                     .read_to_end(&mut data)
@@ -213,10 +219,16 @@ fn validate(resource: Resource<'_>, bytes: &[u8]) -> Result<(), String> {
             let main = archive
                 .by_name(&pack.main)
                 .map_err(|_| format!("插件包里没有脚本 {}", pack.main))?;
+            if main.is_symlink() {
+                return Err("插件包中的脚本不能是符号链接".into());
+            }
             let mut script = String::new();
-            main.take(PACKAGE_LIMIT as u64)
+            main.take(PACKAGE_LIMIT as u64 + 1)
                 .read_to_string(&mut script)
                 .map_err(|e| format!("插件脚本不是可读的 UTF-8 文本：{e}"))?;
+            if script.len() > PACKAGE_LIMIT {
+                return Err("插件脚本超过大小限制".into());
+            }
             Ok(())
         }
     }

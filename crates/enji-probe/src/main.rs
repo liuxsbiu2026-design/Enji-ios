@@ -6,7 +6,7 @@
 //!
 //! Requests are spaced out on purpose; nothing here writes to the account.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, io::Write, path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use ncm_api_rs::{create_client, ApiClient, ApiResponse, Query};
@@ -183,12 +183,32 @@ async fn login() -> Result<()> {
                     bail!("登录成功但没有拿到 MUSIC_U");
                 }
                 let path = cookie_path()?;
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(&path, &cookie)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                let parent = path.parent().context("invalid cookie path")?;
+                fs::create_dir_all(parent)?;
+                let tmp = parent.join(format!(".probe-cookie.{}.tmp", std::process::id()));
+                let write_res = (|| -> std::io::Result<()> {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut file = opts.open(&tmp)?;
+                    file.write_all(cookie.as_bytes())?;
+                    file.flush()?;
+                    drop(file);
+                    fs::rename(&tmp, &path)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err.into());
                 }
                 println!("登录成功，Cookie 已存到 {}（权限 600）", path.display());
                 return Ok(());

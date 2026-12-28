@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -27,6 +27,7 @@ pub(super) const CONCURRENCY: usize = 5;
 
 const CACHE_VERSION: u64 = 1;
 const MAX_CACHED_PLAYLISTS: usize = 40;
+const MAX_CACHE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum number of full playlists retained in RAM (disk cache keeps up to 40).
 pub(crate) const MAX_MEMORY_PLAYLISTS: usize = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -586,7 +587,10 @@ fn parse_cache_file(file: CachedPlaylistFile) -> Option<CachedPlaylist> {
 pub(super) fn load_cache(uid: i64, id: i64) -> Option<CachedPlaylist> {
     let path = cache_path(uid, id);
     let file = fs::File::open(&path).ok()?;
-    let reader = io::BufReader::new(file);
+    if file.metadata().is_ok_and(|meta| meta.len() > MAX_CACHE_FILE_BYTES) {
+        return None;
+    }
+    let reader = io::BufReader::new(file.take(MAX_CACHE_FILE_BYTES));
     let parsed_file: CachedPlaylistFile = serde_json::from_reader(reader).ok()?;
     let parsed = parse_cache_file(parsed_file)?;
     if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {

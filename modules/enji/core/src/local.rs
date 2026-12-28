@@ -1425,19 +1425,36 @@ fn picture_key(data: &[u8]) -> String {
     Sha1::digest(data).iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Maximum encoded cover size accepted from embedded tags (20 MiB).
+const MAX_COVER_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum sidecar `.lrc` file size read into memory (4 MiB).
+const MAX_LRC_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The small cover lists show for a picture, written once: its longer side
-/// `THUMB` pixels, as a JPEG.
+/// `THUMB` pixels, as a JPEG. Applies strict dimension and allocation limits
+/// to guard against embedded image decompression bombs.
 fn thumbnail(data: &[u8]) -> Option<PathBuf> {
+    if data.is_empty() || data.len() > MAX_COVER_BYTES {
+        return None;
+    }
     let path = thumbs_dir().join(format!("{}.jpg", picture_key(data)));
     if path.exists() {
         return Some(path);
     }
-    let picture = image::load_from_memory(data).ok()?;
+    let mut reader = image::ImageReader::new(io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8_192);
+    limits.max_image_height = Some(8_192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let picture = reader.decode().ok()?;
     let small = picture.thumbnail(THUMB, THUMB).into_rgb8();
     fs::create_dir_all(thumbs_dir()).ok()?;
     // Written aside and moved in, so a thread reading the same picture
     // never finds half a file.
-    let partial = path.with_extension(format!("{:?}.part", std::thread::current().id()).replace(['(', ')'], ""));
+    let partial = path.with_extension(format!("{}.{:?}.part", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
     let written = fs::File::create(&partial).ok().and_then(|file| {
         let mut out = BufWriter::new(file);
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&small).ok()
@@ -1516,6 +1533,9 @@ pub fn artwork(url: &str, name: &str) -> Option<PathBuf> {
     let file = tags_of(url, name)?;
     let tag = file.primary_tag().or_else(|| file.first_tag())?;
     let picture = tag.pictures().first()?;
+    if picture.data().is_empty() || picture.data().len() > MAX_COVER_BYTES {
+        return None;
+    }
     let ext = match picture.mime_type().map(|mime| mime.as_str()) {
         Some("image/png") => "png",
         _ => "jpg",
@@ -1523,7 +1543,12 @@ pub fn artwork(url: &str, name: &str) -> Option<PathBuf> {
     let full = full_dir().join(format!("{}.{ext}", picture_key(picture.data())));
     if !full.exists() {
         fs::create_dir_all(full_dir()).ok()?;
-        fs::write(&full, picture.data()).ok()?;
+        let partial = full.with_extension(format!("{}.{:?}.part", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        let write_res = fs::write(&partial, picture.data()).and_then(|()| fs::rename(&partial, &full));
+        if write_res.is_err() {
+            let _ = fs::remove_file(&partial);
+            return None;
+        }
     }
     Some(full)
 }
@@ -1533,7 +1558,14 @@ pub fn artwork(url: &str, name: &str) -> Option<PathBuf> {
 pub fn lyrics(url: &str, name: &str, beside: Option<&str>) -> Vec<lyrics::Line> {
     let beside = beside.and_then(|beside| {
         let mut bytes = Vec::new();
-        bern::files::open(beside).ok()?.read_to_end(&mut bytes).ok()?;
+        bern::files::open(beside)
+            .ok()?
+            .take(MAX_LRC_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_LRC_BYTES {
+            return None;
+        }
         Some(lyrics::parse(&decode_lrc_bytes(&bytes), ""))
     });
     if let Some(lines) = beside.filter(|lines| !lines.is_empty()) {
